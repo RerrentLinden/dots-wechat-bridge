@@ -159,6 +159,40 @@
       }
     },
     {
+      "name": "reply_weixin_message_phase",
+      "description": "Commit at most one ack then one final text reply to an inbound owner message. Read and separately mirror the original in dot first; send only each reply text here. Idempotent per message_id and phase; preserve exact text for retries. Commit ack before final. Final shares the legacy reply slot and waits for ack processing; rejected/uncertain ack does not prevent final. Query returned send_id; accepted is not delivered. No fragments or message edits.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "message_id": {
+            "type": "string"
+          },
+          "phase": {
+            "type": "string",
+            "enum": [
+              "ack",
+              "final"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "message_id",
+          "phase",
+          "text"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
       "name": "send_weixin_notification",
       "description": "Send a proactive notification ONLY when the user explicitly asks a task to use this bridge. Owner only. Never automatically forward dot-origin conversations. notification_id must be stable for retries of one requested notification and unique across different notifications.",
       "inputSchema": {

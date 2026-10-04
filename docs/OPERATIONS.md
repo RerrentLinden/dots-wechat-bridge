@@ -16,6 +16,12 @@ macOS 前台部署使用 `.venv/bin/python scripts/safe-status.py --state-dir ru
 
 先在独立候选目录跑测试和schema检查。更新源码前确保没有sending/preparing。备份原源码并使用SQLite自身backup机制保存私有一致快照，保留当前state/secrets/profile。只停本服务，切换代码后启动，验证health/MCP/计数保留，再在既有插件设置刷新工具。服务暂停时读操作可重试；写操作始终用原稳定ID查状态。
 
+0.5.0 的 ack/final 复用0.4.0已有 outbox 字段，仅新增可重建的索引；不改写历史消息、最终回复身份或订阅。先部署、验证旧工具仍可调用，再在原插件 Refresh tools，并确认新工具真实可调用，最后迁移原自动化提示，不能在工具尚未接通时切换。历史 final 无需补 ack。
+
+事件处理提示按 [回复工作流](REPLY-WORKFLOW.md) 分支：简单请求用旧工具直接 final，复杂任务才 ack → final。此选择由调用方完成，无须修改 Tunnel profile 或回复服务器的配置。若只更新这类提示或教程，桥接0.5.0代码未变，不必重启生产服务。不要用新工具 `phase:"final"` 跳过它的 ack 前置条件。
+
+回滚到0.4.0前停止新两阶段承诺，确认所有 reply_ack 与其 final 均已终态；旧 worker 不懂阶段等待，不得让它处理未终态的两阶段记录。回滚只换代码，不恢复旧数据库覆盖期间新消息。部署准备阶段的自动回滚必须核对没有新增 phased commitments；若有，保持0.5.0源码与私有快照并报告故障，不启动旧 worker。
+
 单一state目录由worker.lock保护。systemd运行时不再启动第二个foreground或managed runtime。对服务做回滚时先检查新旧数据库/队列格式；旧版不能识别媒体字段时，不让它处理媒体待发记录。恢复代码不自动恢复旧数据库，以免丢失更新期间收到的消息。
 
 ## 错误分支

@@ -166,6 +166,7 @@ class WeixinStore:
                                ("upload_id", "TEXT"), ("source_message_id", "TEXT"), ("item_json", "TEXT")):
             if name not in columns:
                 self.db.execute("ALTER TABLE weixin_outbox ADD COLUMN " + name + " " + sql_type)
+        self.db.execute("CREATE INDEX IF NOT EXISTS weixin_reply_order ON weixin_outbox(source_message_id,kind,status)")
         self.db.commit()
     def recover_inflight(self):
         # Only the single daemon calls this, never a read-only status process.
@@ -267,23 +268,60 @@ class WeixinStore:
             raise WeixinError("unknown_owner_message")
         return {"message_id": row["id"], "text": row["text"], "created_at": self.probe.iso(row["created_at"]),
                 "kind": row["kind"], "unsupported_types": json.loads(row["unsupported"]), "source": "owner_weixin_dm",
-                "attachments": self.probe.media.list_for_message(row["id"])}
+                "attachments": self.probe.media.list_for_message(row["id"]),
+                "reply_state": self.reply_state(row["id"])}
+
+    def reply_state(self, message_id):
+        """Read committed slots, including legacy final replies, without writes.
+
+        These are transport commitments, never evidence of dot mirroring.
+        """
+        with self.lock:
+            slots = {}
+            for phase, send_id in (("ack", self.ack_send_id(message_id)), ("final", message_id)):
+                exists = self.db.execute("SELECT 1 FROM weixin_outbox WHERE message_id=?", (send_id,)).fetchone()
+                slots[phase] = ({"committed": True, **self.send_status(send_id)} if exists else
+                                {"committed": False, "send_id": send_id, "status": "not_committed"})
+        return {**slots, "next_phase": "none" if slots['final']['committed'] else
+                "final" if slots['ack']['committed'] else "ack",
+                "original_mirror_key": "weixin_original:" + message_id,
+                "dot_mirror_status": "not_tracked"}
+
+    @staticmethod
+    def ack_send_id(message_id):
+        return "ack_" + hashlib.sha256(encoded([message_id, "ack"]).encode()).hexdigest()[:32]
 
     def queue_reply(self, message_id, text):
+        # The legacy tool still owns the same final slot and client ID.
+        return self._queue_reply(message_id, text, "final", require_ack=False)
+
+    def queue_reply_phase(self, message_id, phase, text):
+        if phase not in ("ack", "final"):
+            raise WeixinError("invalid_reply_phase")
+        return self._queue_reply(message_id, text, phase, require_ack=True)
+
+    def _queue_reply(self, message_id, text, phase, require_ack):
         self.read_message(message_id)
         if not isinstance(text, str) or not text.strip() or len(text.encode()) > 8192:
             raise WeixinError("reply_text_must_be_1_to_8192_bytes")
+        send_id = self.ack_send_id(message_id) if phase == "ack" else message_id
         with self.lock, self.db:
-            old = self.db.execute("SELECT text FROM weixin_outbox WHERE message_id=?", (message_id,)).fetchone()
+            old = self.db.execute("SELECT text FROM weixin_outbox WHERE message_id=?", (send_id,)).fetchone()
             if old:
                 if old["text"] != text:
                     raise WeixinError("reply_already_committed_with_different_text")
             else:
+                if phase == "ack" and self.db.execute("SELECT 1 FROM weixin_outbox WHERE message_id=?", (message_id,)).fetchone():
+                    raise WeixinError("reply_final_already_committed")
+                if phase == "final" and require_ack and not self.db.execute("SELECT 1 FROM weixin_outbox WHERE message_id=? AND kind='reply_ack' AND source_message_id=?", (self.ack_send_id(message_id), message_id)).fetchone():
+                    raise WeixinError("reply_ack_required")
                 self.check_queue_capacity()
                 inbox = self.db.execute("SELECT account,peer FROM weixin_inbox WHERE id=?", (message_id,)).fetchone()
-                self.db.execute("INSERT INTO weixin_outbox(message_id,account,peer,text,client_id,status,created_at) VALUES(?,?,?,?,?,'queued',?)",
-                                (message_id, inbox["account"], inbox["peer"], text, "dots_" + message_id[3:], self.clock()))
-        return self.send_status(message_id)
+                self.db.execute("INSERT INTO weixin_outbox(message_id,account,peer,text,client_id,status,created_at,kind,source_message_id) VALUES(?,?,?,?,?,'queued',?,?,?)",
+                                (send_id, inbox["account"], inbox["peer"], text,
+                                 "dots_" + (send_id if phase == "ack" else message_id[3:]), self.clock(),
+                                 "reply_ack" if phase == "ack" else "reply", message_id))
+        return self.send_status(send_id)
 
     def queue_notification(self, notification_id, text):
         account = self.account()
@@ -327,6 +365,18 @@ class WeixinStore:
         result["recipient_confirmed"] = row["recipient_confirmed_at"] is not None
         result["recipient_confirmation_source"] = "owner_report" if result["recipient_confirmed"] else None
         result.update({"accepted": row["status"] == "accepted", "delivered": None})
+        result['delivery_receipt_available'] = False
+        if row['kind'] in ('reply', 'reply_ack'):
+            source_id = row['source_message_id'] or message_id
+            result['source_message_id'] = source_id
+            result['reply_phase'] = 'ack' if row['kind'] == 'reply_ack' else 'final'
+            result['ack_send_id'] = self.ack_send_id(source_id)
+            with self.lock:
+                ack = self.db.execute("SELECT status FROM weixin_outbox WHERE message_id=? AND account=? AND peer=? AND kind='reply_ack'",
+                                      (result['ack_send_id'], account['id'], account['owner'])).fetchone()
+            result['ack_status'] = ack['status'] if ack else 'not_committed'
+            result['waiting_for_ack'] = (row['kind'] == 'reply' and row['status'] == 'queued' and
+                                        result['ack_status'] in ('queued','preparing','sending','context_required','auth_required'))
         if row["upload_id"]:
             result['transport_status'] = row['status']
             result['status'] = ('accepted' if row['status'] == 'accepted' else
@@ -352,9 +402,20 @@ class WeixinStore:
             return False
         now = self.clock()
         with self.lock, self.db:
-            row = self.db.execute("SELECT * FROM weixin_outbox WHERE status='queued' AND next_at<=? AND account=? ORDER BY created_at LIMIT 1", (now, account["id"])).fetchone()
+            # Waiting finals do not monopolize the queue. Only their own ack
+            # blocks them, including its bounded backoff/context/auth wait.
+            # An uncertain ack is never resent; the independent final may proceed.
+            row = self.db.execute("""SELECT outgoing.* FROM weixin_outbox outgoing
+                WHERE outgoing.status='queued' AND outgoing.next_at<=? AND outgoing.account=?
+                AND NOT (outgoing.kind='reply' AND EXISTS (
+                    SELECT 1 FROM weixin_outbox ack WHERE ack.source_message_id=outgoing.message_id
+                    AND ack.kind='reply_ack' AND ack.status IN ('queued','preparing','sending','context_required','auth_required')))
+                ORDER BY outgoing.created_at,outgoing.rowid LIMIT 1""", (now, account["id"])).fetchone()
             if not row:
                 return False
+            if row['attempts'] >= 3:
+                self.db.execute("UPDATE weixin_outbox SET status='rejected',error_kind='retry_limit' WHERE message_id=?", (row['message_id'],))
+                return True
             if row['peer'] != account['owner']:
                 self.db.execute("UPDATE weixin_outbox SET status='rejected',error_kind='owner_identity_mismatch' WHERE message_id=?", (row['message_id'],))
                 return True

@@ -460,6 +460,8 @@ class Probe:
              "inputSchema": {"type": "object", "properties": {"message_id": {"type": "string"}, "attachment_id": {"type": "string"}}, "required": ["message_id", "attachment_id"], "additionalProperties": False}, "annotations": {"readOnlyHint": True, "openWorldHint": False}},
             {"name": "reply_weixin_message", "description": "Commit one exact text reply to an inbound owner message. Idempotent per message_id; never send the combined dot transcript, only the reply text. Queued or accepted is not a delivery receipt.",
              "inputSchema": {"type": "object", "properties": {"message_id": {"type": "string"}, "text": {"type": "string", "minLength": 1}}, "required": ["message_id", "text"], "additionalProperties": False}, "annotations": {"readOnlyHint": False, "idempotentHint": True, "openWorldHint": True}},
+            {"name": "reply_weixin_message_phase", "description": "Commit at most one ack then one final text reply to an inbound owner message. Read and separately mirror the original in dot first; send only each reply text here. Idempotent per message_id and phase; preserve exact text for retries. Commit ack before final. Final shares the legacy reply slot and waits for ack processing; rejected/uncertain ack does not prevent final. Query returned send_id; accepted is not delivered. No fragments or message edits.",
+             "inputSchema": {"type": "object", "properties": {"message_id": {"type": "string"}, "phase": {"type": "string", "enum": ["ack", "final"]}, "text": {"type": "string", "minLength": 1}}, "required": ["message_id", "phase", "text"], "additionalProperties": False}, "annotations": {"readOnlyHint": False, "idempotentHint": True, "openWorldHint": True}},
             {"name": "send_weixin_notification", "description": "Send a proactive notification ONLY when the user explicitly asks a task to use this bridge. Owner only. Never automatically forward dot-origin conversations. notification_id must be stable for retries of one requested notification and unique across different notifications.",
              "inputSchema": {"type": "object", "properties": {"notification_id": {"type": "string", "minLength": 1, "maxLength": 128}, "text": {"type": "string", "minLength": 1}}, "required": ["notification_id", "text"], "additionalProperties": False}, "annotations": {"readOnlyHint": False, "idempotentHint": True, "openWorldHint": True}},
             {"name": "get_weixin_send_status", "description": "Read exact outgoing text and accepted/error/uncertain status for a reply or explicitly requested notification. delivered is unknown without an upstream delivery receipt.",
@@ -478,10 +480,10 @@ class Probe:
                 return None
             if method == "server/discover":
                 result = {"resultType": "complete", "supportedVersions": [VERSION],
-                          "serverInfo": {"name": "dots-wechat-bridge", "version": "0.4.0"},
+                          "serverInfo": {"name": "dots-wechat-bridge", "version": "0.5.0"},
                           "capabilities": {"tools": {}, "events": {}}}
             elif method == "initialize":
-                result = {"protocolVersion": VERSION, "serverInfo": {"name": "dots-wechat-bridge", "version": "0.4.0"},
+                result = {"protocolVersion": VERSION, "serverInfo": {"name": "dots-wechat-bridge", "version": "0.5.0"},
                           "capabilities": {"tools": {}, "events": {}}}
             elif method == "ping":
                 result = {}
@@ -516,6 +518,8 @@ class Probe:
                     return {"jsonrpc": "2.0", "id": request_id, "result": result}
                 elif params.get("name") == "reply_weixin_message" and set(args) == {"message_id", "text"} and isinstance(args["message_id"], str):
                     content = self.weixin.queue_reply(args["message_id"], args["text"])
+                elif params.get("name") == "reply_weixin_message_phase" and set(args) == {"message_id", "phase", "text"} and isinstance(args["message_id"], str):
+                    content = self.weixin.queue_reply_phase(args["message_id"], args["phase"], args["text"])
                 elif params.get("name") == "send_weixin_notification" and set(args) == {"notification_id", "text"}:
                     content = self.weixin.queue_notification(args["notification_id"], args["text"])
                 elif params.get("name") == "get_weixin_send_status" and set(args) == {"send_id"} and isinstance(args["send_id"], str):
